@@ -1541,6 +1541,7 @@ pub(crate) async fn local_start(op: &str, queued: bool) -> ResultMsg<()> {
                 *out = Output::Local;
                 drop(out);
                 active.sticky.store(false, Release);
+                crate::audio_bridge::on_house_outputs(&physical_snapshot());
             }
         }
     } else if follower_active() || receiving() {
@@ -1713,6 +1714,7 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
             } else {
                 disconnect(&app).await?
             };
+            crate::audio_bridge::on_house_outputs(&physical_snapshot());
             Ok(msg)
         }
         "both_only" => {
@@ -2265,6 +2267,9 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
         }
     }
     let mut out = snapshot();
+    if op == "name" {
+        crate::audio_bridge::on_station_name(&local_name());
+    }
     out["answer"] = json!(result);
     reply(StatusCode::OK, out)
 }
