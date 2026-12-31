@@ -231,6 +231,7 @@ async fn launch_rpc(
     let output_stream = Arc::new(tokio::sync::Mutex::new(None));
     let ring = super::ring::Lifetime::new(manifest.permissions.iter().any(|p| p == super::ring::PERMISSION));
     let ring_client = ring.0.clone();
+    let tap_session = Arc::new(tokio::sync::Mutex::new(None));
     let port = manifest.permissions.iter().any(|p| p == "dialog.complete")
         .then(|| Arc::new(crate::deferred::Port::default()));
     let callback = port.as_ref().map(Arc::downgrade);
@@ -246,7 +247,7 @@ async fn launch_rpc(
                 return Box::pin(async move { result });
             }
             let callback = callback.clone();
-            let (host, m, output_stream, ring) = (host.clone(), m.clone(), output_stream.clone(), ring_client.clone());
+            let (host, m, output_stream, ring, tap_session) = (host.clone(), m.clone(), output_stream.clone(), ring_client.clone(), tap_session.clone());
             Box::pin(async move {
                 let host = host.upgrade().ok_or("Ядро завершилось")?;
                 if method == "dialog.complete" {
@@ -255,7 +256,7 @@ async fn launch_rpc(
                         log::warn!("deferred: stage=rejected reason={reason}");
                     });
                 }
-                host.plugin_rpc_with_runtime(&m, Some(&output_stream), Some(&ring), &method, params).await
+                host.plugin_rpc_with_runtime(&m, Some(&output_stream), Some(&ring), Some(&tap_session), &method, params).await
             })
         }),
     );

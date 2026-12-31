@@ -215,6 +215,14 @@ impl Mic {
         self.publish_inner(pcm);
     }
 
+    /// Раздать кадр с удалённого микрофона (включает временный override на 600 мс).
+    pub fn feed_external(&self, pcm: Vec<i16>) {
+        if !self.is_external_override() {
+            self.set_external_override(true);
+        }
+        self.publish_external(pcm);
+    }
+
     fn publish_inner(&self, mut pcm: Vec<i16>) {
         let received_at = Instant::now();
         if self.muted.load(Ordering::Acquire) {
@@ -459,13 +467,15 @@ impl Sink {
 }
 
 struct Playing {
-    sink: Sink,
+    sink: Option<Sink>,
     /// Bluetooth-выход, на котором открыт плеер. None — динамик Станции.
     bt_pcm: Option<String>,
     queue: Option<SyncSender<Vec<u8>>>,
     pump: Option<thread::JoinHandle<std::io::Result<()>>>,
     exited: Arc<AtomicBool>,
     low_latency: bool,
+    tap_gen: u64,
+    role: crate::bluetooth::AudioRole,
     lim: Limiter,
     up: Option<Upsampler>,
     boost: f64,
@@ -495,9 +505,14 @@ impl Drop for Playing {
     fn drop(&mut self) {
         self.exited.store(true, Ordering::Release);
         self.queue.take();
-        if self.sink.running() {
-            self.sink.interrupt();
-            self.sink.reap();
+        if let Some(sink) = self.sink.as_mut()
+            && sink.running()
+        {
+            sink.interrupt();
+            sink.reap();
+        }
+        if self.tap_gen != 0 {
+            crate::audio_tap::send_voice_stop(self.role, self.tap_gen);
         }
     }
 }
@@ -558,7 +573,7 @@ impl Player {
 
     /// На сколько звук слышен позже, чем отдан плееру. Динамик Станции — почти сразу.
     pub fn delay(&self) -> Duration {
-        match self.cur.lock().unwrap().as_ref().map(|p| &p.sink) {
+        match self.cur.lock().unwrap().as_ref().and_then(|p| p.sink.as_ref()) {
             Some(Sink::Mixer(_)) => crate::bluetooth::mix::DELAY,
             _ => Duration::ZERO,
         }
@@ -619,6 +634,49 @@ impl Player {
         self.wait_released(Duration::from_millis(1500));
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
+        let tap = crate::audio_tap::voice_route(role);
+        let tap_gen = crate::audio_tap::begin_voice(role);
+        let mut start_guard = TapStopGuard(tap_gen, role);
+        if !tap.local {
+            let (tx, rx) = sync_channel::<Vec<u8>>(PLAY_QUEUE_CHUNKS);
+            let queued = Arc::new(AtomicUsize::new(0));
+            let exited = Arc::new(AtomicBool::new(false));
+            let (pump_queued, pump_exited) = (queued.clone(), exited.clone());
+            let pump = thread::Builder::new()
+                .name("tap-pump".into())
+                .stack_size(128 * 1024)
+                .spawn(move || pump_tap(rx, pump_queued, pump_exited, out, role, tap_gen))?;
+            let mut current = self.cur.lock().unwrap();
+            if self.generation.load(Ordering::Acquire) != generation {
+                exited.store(true, Ordering::Release);
+                drop(tx);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            start_guard.0 = 0;
+            *current = Some(Playing {
+                sink: None,
+                bt_pcm: None,
+                queue: Some(tx),
+                pump: Some(pump),
+                exited,
+                low_latency: false,
+                tap_gen,
+                role,
+                lim: Limiter::new(rate),
+                up,
+                boost: 1.0,
+                direct: false,
+                bypass_gain: None,
+                shaped: Vec::new(),
+                up_buf: Vec::new(),
+                queued,
+                out_bps: out.max(1) * 2,
+                in_rate: rate.max(1),
+                lag_noted: false,
+                skipped: 0.0,
+            });
+            return Ok(());
+        }
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
         if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
         let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
@@ -686,7 +744,7 @@ impl Player {
         let pump = thread::Builder::new()
             .name("aplay-pump".into())
             .stack_size(128 * 1024)
-            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out, low_latency))?;
+            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out, low_latency, tap_gen, role))?;
         let mut current = self.cur.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation {
             drop(tx);
@@ -702,13 +760,16 @@ impl Player {
             });
             return Err(std::io::ErrorKind::Interrupted.into());
         }
+        start_guard.0 = 0;
         *current = Some(Playing {
-            sink,
+            sink: Some(sink),
             bt_pcm,
             queue: Some(tx),
             pump: Some(pump),
             exited,
             low_latency,
+            tap_gen,
+            role,
             lim: Limiter::new(rate),
             up,
             boost: 1.0,
@@ -867,12 +928,14 @@ impl Player {
         while !cancelled() && !pump.is_finished() && start.elapsed() < timeout {
             thread::sleep(Duration::from_millis(10));
         }
-        let status = p.sink.wait(timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
-        if let Some(status) = status.filter(|s| !s.success()) {
-            if status.code().is_some() && p.low_latency && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {
-                log::warn!("динамик (aplay): параметры -B/-F не приняты, возвращаюсь к стандартному буферу");
+        if let Some(mut sink) = p.sink.take() {
+            let status = sink.wait(timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
+            if let Some(status) = status.filter(|s| !s.success()) {
+                if status.code().is_some() && p.low_latency && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {
+                    log::warn!("динамик (aplay): параметры -B/-F не приняты, возвращаюсь к стандартному буферу");
+                }
+                return Err(std::io::Error::other(format!("проигрыватель завершился ({status})")));
             }
-            return Err(std::io::Error::other(format!("проигрыватель завершился ({status})")));
         }
         if !pump.is_finished() {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "очередь звука не опустела вовремя"));
@@ -888,18 +951,23 @@ impl Player {
             current.take()
         };
         if let Some(mut p) = playing {
-            {
-                let (lock, _) = &*self.closing;
-                *lock.lock().unwrap() += 1;
-            }
             p.exited.store(true, Ordering::Release);
             p.queue.take();
-            p.sink.interrupt();
-            let closing = self.closing.clone();
-            thread::spawn(move || {
-                let _g = ClosingGuard(closing);
-                p.sink.reap();
-            });
+            if let Some(mut sink) = p.sink.take() {
+                {
+                    let (lock, _) = &*self.closing;
+                    *lock.lock().unwrap() += 1;
+                }
+                sink.interrupt();
+                let closing = self.closing.clone();
+                thread::spawn(move || {
+                    let _g = ClosingGuard(closing);
+                    sink.reap();
+                });
+            }
+            if p.tap_gen != 0 {
+                crate::audio_tap::send_voice_stop(p.role, p.tap_gen);
+            }
         }
     }
 
@@ -924,17 +992,22 @@ impl Player {
         let Some(mut p) = playing else { return };
         p.exited.store(true, Ordering::Release);
         p.queue.take();
-        if now {
-            {
-                let (lock, _) = &*self.closing;
-                *lock.lock().unwrap() += 1;
+        if let Some(mut sink) = p.sink.take() {
+            if now {
+                {
+                    let (lock, _) = &*self.closing;
+                    *lock.lock().unwrap() += 1;
+                }
+                let _g = ClosingGuard(self.closing.clone());
+                sink.interrupt();
+                sink.reap();
+            } else {
+                let _ = sink.wait(Duration::from_secs(2), || false);
             }
-            let _g = ClosingGuard(self.closing.clone());
-            p.sink.interrupt();
-            p.sink.reap();
-            return;
         }
-        let _ = p.sink.wait(Duration::from_secs(2), || false);
+        if p.tap_gen != 0 {
+            crate::audio_tap::send_voice_stop(p.role, p.tap_gen);
+        }
     }
 }
 
@@ -1052,6 +1125,57 @@ impl PlaybackReference {
     }
 }
 
+struct TapStopGuard(u64, crate::bluetooth::AudioRole);
+impl Drop for TapStopGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            crate::audio_tap::send_voice_stop(self.1, self.0);
+        }
+    }
+}
+
+fn pump_tap(
+    rx: Receiver<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+    exited: Arc<AtomicBool>,
+    output_rate: usize,
+    role: crate::bluetooth::AudioRole,
+    tap_gen: u64,
+) -> std::io::Result<()> {
+    struct ExitFlag(Arc<AtomicBool>);
+    impl Drop for ExitFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _exit_guard = ExitFlag(exited.clone());
+    let _tap_stop = TapStopGuard(tap_gen, role);
+    let period_bytes = (output_rate / 50).max(1) * 2;
+    let bps = (output_rate.max(1) * 2) as f64;
+    let mut next_at = Instant::now();
+    for packet in rx {
+        for b in packet.chunks(period_bytes) {
+            if exited.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            crate::audio_tap::send_voice_pcm(role, output_rate, b);
+            queued.fetch_sub(b.len(), Ordering::Relaxed);
+            next_at += Duration::from_secs_f64(b.len() as f64 / bps);
+            while !exited.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now >= next_at {
+                    if now.saturating_duration_since(next_at) > Duration::from_millis(250) {
+                        next_at = now;
+                    }
+                    break;
+                }
+                thread::sleep((next_at - now).min(Duration::from_millis(20)));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pump(
     mut stdin: impl std::io::Write,
     rx: Receiver<Vec<u8>>,
@@ -1061,6 +1185,8 @@ fn pump(
     reference: Option<(Arc<Mutex<PlaybackReference>>, u64)>,
     output_rate: usize,
     low_latency: bool,
+    tap_gen: u64,
+    role: crate::bluetooth::AudioRole,
 ) -> std::io::Result<()> {
     struct ExitFlag(Arc<AtomicBool>);
     impl Drop for ExitFlag {
@@ -1069,6 +1195,7 @@ fn pump(
         }
     }
     let _exit_guard = ExitFlag(exited);
+    let _tap_stop = TapStopGuard(tap_gen, role);
     let mut chunks_written = 0usize;
     // Limit the distance between the VQE reference and the AEC3 reference
     // even when an engine sends an entire sentence in a single write.
@@ -1077,6 +1204,9 @@ fn pump(
         for b in packet.chunks(period_bytes) {
             if let Some(rate) = ref_rate {
                 send_vqe_ref_mono(b, rate);
+            }
+            if tap_gen != 0 {
+                crate::audio_tap::send_voice_pcm(role, output_rate, b);
             }
             if let Err(err) = stdin.write_all(b) {
                 if low_latency && chunks_written < 4 && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {

@@ -303,7 +303,7 @@ impl Host {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
-        self.plugin_rpc_with_runtime(m, output_stream, None, method, params).await
+        self.plugin_rpc_with_runtime(m, output_stream, None, None, method, params).await
     }
 
     pub(super) async fn plugin_rpc_with_runtime(
@@ -311,6 +311,7 @@ impl Host {
         m: &Manifest,
         output_stream: Option<&Arc<tokio::sync::Mutex<Option<crate::multiroom::PluginOutput>>>>,
         ring: Option<&super::ring::Session>,
+        tap_session: Option<&Arc<tokio::sync::Mutex<Option<crate::audio_tap::Session>>>>,
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
@@ -431,6 +432,42 @@ impl Host {
                 Ok(Value::Null)
             }
             "realtime.tool" if m.provides("realtime") => crate::plugin_voice::on_tool(&m.id, params).await,
+            "audio.tap.open" if m.provides(crate::audio_tap::CAPABILITY_TAP) && has(crate::audio_tap::PERMISSION) => {
+                let slot = tap_session.ok_or("Канал audio.tap не инициализирован")?;
+                let mut g = slot.lock().await;
+                let _ = g.take();
+                let (session, socket) = crate::audio_tap::open(&m.id, self.hooks.feed_mic.clone())?;
+                *g = Some(session);
+                Ok(json!({"socket": socket, "in_dialog": (self.hooks.dialog_active)()}))
+            }
+            "audio.tap.status" if m.provides(crate::audio_tap::CAPABILITY_TAP) && has(crate::audio_tap::PERMISSION) => {
+                Ok(json!({"in_dialog": (self.hooks.dialog_active)()}))
+            }
+            "audio.tap.route" if m.provides(crate::audio_tap::CAPABILITY_TAP) && has(crate::audio_tap::PERMISSION) => {
+                let slot = tap_session.ok_or("Канал audio.tap не инициализирован")?;
+                let g = slot.lock().await;
+                let id = g.as_ref().ok_or("Сессия audio.tap не открыта")?.id();
+                crate::audio_tap::set_routes(id, &params)
+            }
+            "audio.tap.close" if m.provides(crate::audio_tap::CAPABILITY_TAP) && has(crate::audio_tap::PERMISSION) => {
+                if let Some(slot) = tap_session {
+                    *slot.lock().await = None;
+                }
+                Ok(json!({"ok": true}))
+            }
+            "audio.tap.trigger" | "audio.tap.cancel" | "music.control"
+                if m.provides(crate::audio_tap::CAPABILITY_TAP) && has(crate::audio_tap::PERMISSION) =>
+            {
+                (self.hooks.tap_action)(method, params);
+                Ok(json!({"ok": true}))
+            }
+            "outputs.list" if m.provides(crate::audio_tap::CAPABILITY_OUTPUTS) => {
+                Ok(crate::multiroom::house::physical_snapshot())
+            }
+            "outputs.set" if m.provides(crate::audio_tap::CAPABILITY_OUTPUTS) => {
+                let _ = crate::web::apply_bridge_output_command(self, &params).await?;
+                Ok(crate::multiroom::house::physical_snapshot())
+            }
             _ => Err(format!("Метод «{}» недоступен плагину", clip(method, 60))),
         }
     }
@@ -480,10 +517,10 @@ mod tests {
         let host = Host::new(dir.clone(), super::super::Hooks::default());
         let ring = super::super::ring::Lifetime::new(true);
         let mut m = Manifest { id:"rgb-probe".into(),kind:"rust".into(),api:2,..Default::default() };
-        assert!(host.plugin_rpc_with_runtime(&m,None,Some(&ring.0),"led.rgb.capabilities",Value::Null).await.is_err());
+        assert!(host.plugin_rpc_with_runtime(&m,None,Some(&ring.0),None,"led.rgb.capabilities",Value::Null).await.is_err());
         m.permissions.push("led.rgb".into());
         assert!(host.plugin_rpc(&m,"led.rgb.capabilities",Value::Null).await.is_err());
-        assert!(host.plugin_rpc_with_runtime(&m,None,Some(&ring.0),"led.rgb.capabilities",Value::Null).await.is_ok());
+        assert!(host.plugin_rpc_with_runtime(&m,None,Some(&ring.0),None,"led.rgb.capabilities",Value::Null).await.is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -812,6 +849,56 @@ mod tests {
             *seen.lock().unwrap(),
             vec![("note".into(), "Заметки".into(), "Алиса".into(), "Раунд 1".into())]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn audio_tap_requires_capability_and_permission() {
+        let _tap_guard = crate::audio_tap::TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("jarvis-tap-perm-{}", crate::settings::rand_hex(6)));
+        let host = Host::new(dir.clone(), super::super::Hooks::default());
+        let slot = Arc::new(tokio::sync::Mutex::new(None));
+
+        let no_perm = Manifest {
+            id: "tap-noperm".into(),
+            kind: "rust".into(),
+            api: 2,
+            provides: vec![crate::audio_tap::CAPABILITY_TAP.into()],
+            ..Default::default()
+        };
+        assert!(host.plugin_rpc_with_runtime(&no_perm, None, None, Some(&slot), "audio.tap.open", json!({})).await.is_err());
+
+        let no_cap = Manifest {
+            id: "tap-nocap".into(),
+            kind: "rust".into(),
+            api: 2,
+            permissions: vec![crate::audio_tap::PERMISSION.into()],
+            ..Default::default()
+        };
+        assert!(host.plugin_rpc_with_runtime(&no_cap, None, None, Some(&slot), "audio.tap.open", json!({})).await.is_err());
+
+        let allowed = Manifest {
+            id: "tap-ok".into(),
+            kind: "rust".into(),
+            api: 2,
+            provides: vec![crate::audio_tap::CAPABILITY_TAP.into()],
+            permissions: vec![crate::audio_tap::PERMISSION.into()],
+            ..Default::default()
+        };
+        let res = host
+            .plugin_rpc_with_runtime(&allowed, None, None, Some(&slot), "audio.tap.open", json!({}))
+            .await
+            .unwrap();
+        let sock = res["socket"].as_str().unwrap();
+        assert_eq!(res["in_dialog"], false);
+        assert!(std::path::Path::new(sock).exists());
+        let st = host
+            .plugin_rpc_with_runtime(&allowed, None, None, Some(&slot), "audio.tap.status", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(st["in_dialog"], false);
+        assert!(host.plugin_rpc_with_runtime(&allowed, None, None, Some(&slot), "audio.tap.close", json!({})).await.is_ok());
+        assert!(!std::path::Path::new(sock).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

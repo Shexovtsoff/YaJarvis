@@ -968,16 +968,24 @@ fn plan_merged_selection(
     }
 }
 
-async fn audio_bridge_outputs(State(_app): State<App>) -> Response {
+async fn audio_bridge_outputs(State(app): State<App>) -> Response {
     let house = crate::multiroom::house::physical_snapshot();
-    reply(StatusCode::OK, merge_outputs_snapshot(&house, None))
+    let virt = app
+        .plugins
+        .capability_request(crate::audio_tap::CAPABILITY_OUTPUTS, "audio.outputs", Value::Null)
+        .await
+        .and_then(Result::ok);
+    reply(StatusCode::OK, merge_outputs_snapshot(&house, virt.as_ref()))
 }
 
 pub(crate) async fn apply_bridge_output_command(
-    _plugins: &crate::plugins::Host,
+    plugins: &crate::plugins::Host,
     v: &Value,
 ) -> Result<Value, String> {
-    let virt: Option<Value> = None;
+    let virt = plugins
+        .capability_request(crate::audio_tap::CAPABILITY_OUTPUTS, "audio.outputs", Value::Null)
+        .await
+        .and_then(Result::ok);
     if v.get("leave_follower").and_then(Value::as_bool) == Some(true) {
         crate::multiroom::house::disconnect_current().await?;
         let house_after = crate::multiroom::house::physical_snapshot();
@@ -1004,7 +1012,7 @@ pub(crate) async fn apply_bridge_output_command(
         return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
     }
     let house = crate::multiroom::house::physical_snapshot();
-    let (want_local, want_house_ids, _want_node_ids) = plan_merged_selection(&house, virt.as_ref(), v)?;
+    let (want_local, want_house_ids, want_node_ids) = plan_merged_selection(&house, virt.as_ref(), v)?;
 
     let cur_house_local = house["local_active"].as_bool().unwrap_or(true);
     let cur_house_ids: Vec<String> = house["active_peers"]
@@ -1024,7 +1032,25 @@ pub(crate) async fn apply_bridge_output_command(
         house
     };
 
-    Ok(merge_outputs_snapshot(&house_after, None))
+    let virt_after = if virt.is_some() {
+        plugins
+            .capability_request(
+                crate::audio_tap::CAPABILITY_OUTPUTS,
+                "audio.set_virtual",
+                json!({
+                    "local": want_local,
+                    "has_physical_peers": !want_house_ids.is_empty(),
+                    "node_ids": want_node_ids,
+                }),
+            )
+            .await
+            .and_then(Result::ok)
+            .or(virt)
+    } else {
+        None
+    };
+
+    Ok(merge_outputs_snapshot(&house_after, virt_after.as_ref()))
 }
 
 async fn audio_bridge_set_output(State(app): State<App>, Json(v): Json<Value>) -> Response {

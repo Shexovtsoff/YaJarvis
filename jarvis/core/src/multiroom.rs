@@ -767,6 +767,10 @@ impl Lead {
                     bytes: Arc::from(bytes),
                 })
                 .is_ok();
+        let tap_music = crate::audio_tap::music_route();
+        if tap_music.tap {
+            crate::audio_tap::send_music_pcm(bytes, at);
+        }
         if sent {
             let now = us() as u64;
             let last = g.last.swap(now, AcqRel);
@@ -776,7 +780,7 @@ impl Lead {
         }
         let side = if sent { local_side } else { Side::Both };
         let deadline = at + g.cfg.delay * 1000;
-        let mute_local = output == Output::Remote;
+        let mute_local = output == Output::Remote || !tap_music.local;
         let send_ref = !mono
             && !mute_local
             && crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music).is_none();
@@ -802,7 +806,8 @@ impl Lead {
         if let Some((at, mut data, send_ref)) = self.queue.pop_front() {
             wait_until(at).await;
             // A transfer can happen while older frames are still buffered.
-            let remote = frame_output(*self.group.output.lock().unwrap()) == Output::Remote;
+            let remote = frame_output(*self.group.output.lock().unwrap()) == Output::Remote
+                || !crate::audio_tap::music_route().local;
             if remote {
                 data.fill(0);
             } else if send_ref {
@@ -862,7 +867,9 @@ impl PluginOutput {
         if mixer.is_none() && let Some(output) = slot {
             output.speaker = None;
         }
+        let tap_music = crate::audio_tap::music_route();
         if raw.is_empty() {
+            crate::audio_tap::send_music_stop();
             if let Some(output) = slot {
                 let mut drained = true;
                 if let Some(lead) = output.lead.as_mut() {
@@ -900,25 +907,37 @@ impl PluginOutput {
         if slot.is_none() {
             if let Some(lead) = lead_now {
                 *slot = Some(Self { lead: Some(lead), eq: MusicEq::new(), speaker: None });
-            } else if mixer.is_some() || crate::mp3_stream::eq_active() {
+            } else if mixer.is_some() || crate::mp3_stream::eq_active() || tap_music.tap {
                 *slot = Some(Self { lead: None, eq: MusicEq::new(), speaker: None });
             }
         }
         let Some(output) = slot else {
+            if !tap_music.tap {
+                crate::audio_tap::send_music_stop();
+            }
             return Ok(bt_device.map_or(Value::Null, |dev| json!({"active": false, "device": dev})));
         };
         let mut bytes = B64.decode(raw).map_err(|_| "PCM")?;
         if bytes.len() < 4 || bytes.len() % 4 != 0 {
             return Err("PCM".into());
         }
+        if !tap_music.tap {
+            crate::audio_tap::send_music_stop();
+        }
         let paced = if let Some(lead) = output.lead.as_mut() {
             lead.push(&bytes, &mut output.eq, false, &mut local).await.map_err(|e| e.to_string())?;
             true
         } else {
+            if tap_music.tap {
+                crate::audio_tap::send_music_pcm(&bytes, 0);
+            }
             output.eq.process_s16le(&mut bytes);
             local = bytes;
             false
         };
+        if !tap_music.local && output.lead.is_none() {
+            local.fill(0);
+        }
         if let Some(device) = &mixer {
             if !local.is_empty() { output.play(device, &local).await?; }
             return Ok(json!({"active": true, "paced": true, "pcm": ""}));

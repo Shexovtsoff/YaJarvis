@@ -1032,7 +1032,35 @@ async fn stream_mp3(
             out_bytes.extend_from_slice(&rs.to_le_bytes());
         }
 
-        // Follow a newly connected headset without restarting the track.
+        // Follow a newly connected headset or external audio.tap route without restarting the track.
+        let tap_music = crate::audio_tap::music_route();
+        if !tap_music.tap {
+            crate::audio_tap::send_music_stop();
+        }
+        if !tap_music.local && group.is_none() {
+            if stdin.is_some() {
+                stdin = None;
+                drop(player_guard.take());
+                device = None;
+            }
+            if tap_music.tap {
+                crate::audio_tap::send_music_pcm(&out_bytes, 0);
+            }
+            if !first_audio
+                && let Some(deadline) = next_write.checked_sub(LEAD)
+            {
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+            first_audio = false;
+            next_write = next_write.max(Instant::now())
+                + Duration::from_secs_f64(out_bytes.len() as f64 / BYTES_PER_SEC);
+            let est_dur = if known_dur > 0.0 { known_dur } else { decoded_secs };
+            progress(decoded_secs.min(est_dur.max(decoded_secs)), est_dur);
+            if fading.is_some_and(|(pos, total)| pos >= total) {
+                break;
+            }
+            continue;
+        }
         let route = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
         if route != device {
             stdin = None;
@@ -1059,11 +1087,17 @@ async fn stream_mp3(
             // deadline across a group change, reconnect or return to solo.
             next_write = Instant::now();
         } else if mono {
+            if tap_music.tap {
+                crate::audio_tap::send_music_pcm(&out_bytes, 0);
+            }
             downmix(&out_bytes, &mut mono_bytes);
             write_audio(writer, &mono_bytes)
                 .await
                 .map_err(|e| format!("Аудио вывод: {e}"))?;
         } else {
+            if tap_music.tap {
+                crate::audio_tap::send_music_pcm(&out_bytes, 0);
+            }
             if device.is_none() {
                 crate::audio::send_vqe_ref_stereo_48k(&out_bytes);
             }
@@ -1088,6 +1122,7 @@ async fn stream_mp3(
     if let (Some(lead),Some(pipe))=(group.as_mut(),stdin.as_mut()) {
         lead.finish(pipe).await.map_err(|e|e.to_string())?;
     }
+    crate::audio_tap::send_music_stop();
     drop(stdin);
     if let Some(output) = player_guard {
         output.finish().await;

@@ -81,6 +81,7 @@ mod net;
 mod plugins;
 mod quasar_state;
 mod rules;
+mod audio_tap;
 mod secrets;
 mod session;
 mod settings;
@@ -693,6 +694,59 @@ async fn run(f: Flags, store: settings::Store) {
                     station_diagnostics::inspect(&engine, section, source, limit)
                 })
             },
+            feed_mic: {
+                let cell = engine_cell.clone();
+                Arc::new(move |pcm| {
+                    if let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) {
+                        e.mic.feed_external(pcm);
+                    }
+                })
+            },
+            tap_action: {
+                let cell = engine_cell.clone();
+                let hcell = host_cell.clone();
+                Arc::new(move |method, params| {
+                    let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) else { return; };
+                    match method {
+                        "audio.tap.trigger" => {
+                            let src = params["source"].as_str().filter(|s| !s.is_empty()).unwrap_or("удалённый микрофон");
+                            e.trigger(src, 1.0);
+                        }
+                        "audio.tap.cancel" => {
+                            let reason = params["reason"].as_str().filter(|s| !s.is_empty()).unwrap_or("удалённая кнопка");
+                            e.end_chat(reason);
+                        }
+                        "music.control" => {
+                            let op = params["action"].as_str().unwrap_or("").to_owned();
+                            if op == "play_pause" && e.timers.is_ringing() {
+                                e.dismiss_timer_button("audio.tap");
+                                return;
+                            }
+                            let hcell = hcell.clone();
+                            let e_task = e.clone();
+                            e.rt.spawn(async move {
+                                let Some(host) = hcell.get().and_then(std::sync::Weak::upgrade) else { return; };
+                                if op == "play_pause" {
+                                    if e_task.music.phone_command("toggle").await.is_some() {
+                                        host.emit_event(json!({"type": "music.state", "playing": e_task.music.playing()}));
+                                        return;
+                                    }
+                                    let cmd = if e_task.music.local_playing() { "pause" } else { "resume" };
+                                    if let Err(err) = e_task.music.transport(&host, cmd, serde_json::Value::Null).await {
+                                        log::info!("audio.tap: {cmd}: {err}");
+                                    }
+                                    host.emit_event(json!({"type": "music.state", "playing": e_task.music.playing()}));
+                                } else if e_task.music.phone_command(&op).await.is_none()
+                                    && let Err(err) = e_task.music.transport(&host, &op, serde_json::Value::Null).await
+                                {
+                                    log::info!("audio.tap: {op}: {err}");
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                })
+            },
             transcribe: {
                 let cell = engine_cell.clone();
                 Box::new(move |audio_b64, format, language| {
@@ -1300,6 +1354,16 @@ async fn run(f: Flags, store: settings::Store) {
             },
             move || e_scale.upgrade().map_or(1.0, |e| e.alarm_music_gain_scale()),
         );
+        #[cfg(unix)]
+        {
+            let mut music_rx = music.playback_changes();
+            let host_ev = engine.host.clone();
+            tokio::spawn(async move {
+                while music_rx.changed().await.is_ok() {
+                    host_ev.emit_event(json!({"type": "music.state", "playing": *music_rx.borrow()}));
+                }
+            });
+        }
         let e = Arc::downgrade(&engine);
         let duck_store = store.clone();
         music::alice_duck_loop(

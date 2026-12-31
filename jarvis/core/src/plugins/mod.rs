@@ -772,6 +772,12 @@ impl Manifest {
         {
             return Err("Realtime-провайдер — Rust-плагин с api: 2 и собственным id".into());
         }
+        if (self.provides(crate::audio_tap::CAPABILITY_TAP)
+            || self.provides(crate::audio_tap::CAPABILITY_OUTPUTS))
+            && (self.kind != "rust" || self.api != 2)
+        {
+            return Err("audio_tap и audio_outputs — Rust-плагин с api: 2".into());
+        }
         if self.kind == "module" && (self.id != self.main || self.provides != [self.main.clone()]) {
             return Err("Манифест встроенного модуля должен указывать его собственные id, main и provides".into());
         }
@@ -934,6 +940,10 @@ pub struct Hooks {
     pub profiles: Box<dyn Fn() -> Vec<Value> + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
     pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
+    /// Подать кадр PCM (16 кГц моно s16le) с внешнего микрофона.
+    pub feed_mic: Arc<dyn Fn(Vec<i16>) + Send + Sync>,
+    /// Действия сессии `audio.tap`: trigger / cancel / media.
+    pub tap_action: Arc<dyn Fn(&str, Value) + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -959,6 +969,8 @@ impl Default for Hooks {
             profiles: Box::new(Vec::new),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
+            feed_mic: Arc::new(|_| {}),
+            tap_action: Arc::new(|_, _| {}),
         }
     }
 }
@@ -2440,6 +2452,23 @@ impl Host {
             }
         }
         None
+    }
+
+    /// Запрос к запущенному Rust-плагину, объявившему `capability` в `provides`.
+    pub async fn capability_request(&self, capability: &str, method: &str, params: Value) -> Option<Result<Value, String>> {
+        let proc = {
+            let g = self.inner.lock().unwrap();
+            g.plugins.values().find_map(|p| {
+                if !p.manifest.provides(capability) {
+                    return None;
+                }
+                match p.rt.as_ref() {
+                    Some(Runtime::Process(proc)) if proc.running() => Some(proc.clone()),
+                    _ => None,
+                }
+            })
+        }?;
+        Some(proc.request(method, params, Duration::from_secs(3)).await)
     }
 
     /// Быстрые команды плагинов: Some(ответ) — фраза разобрана без модели.
