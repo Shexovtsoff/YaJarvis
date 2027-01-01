@@ -433,25 +433,34 @@ impl VirtualSpeakers {
         json!({ "nodes": items, "generation": g.persisted.generation })
     }
 
-    /// Формат совместим с `audio.outputs` / `merge_outputs_snapshot` из PR #504.
+    /// Формат совместим с `jarvis/core/src/web/virtual_outputs.rs` в `main` (PR #729).
     pub fn outputs_snapshot(&self) -> Value {
         let g = self.inner.read().unwrap();
-        let nodes: Vec<Value> = g
+        let outputs: Vec<Value> = g
             .persisted
             .nodes
             .iter()
             .filter(|n| n.enabled && g.peers.contains_key(&n.id))
+            .take(64)
             .map(|n| {
                 json!({
-                    "id": n.id,
-                    "name": n.name,
-                    "connected": true,
-                    "allow_speaker": n.allow_speaker,
-                    "allow_mic": n.allow_mic,
+                    "kind": "node",
+                    "group": "virtual",
+                    "id": format!("node:{}", n.id),
+                    "node_id": n.id,
+                    "online": true,
+                    "label": n.name,
+                    "sub": "",
+                    "icon": "pc",
                 })
             })
             .collect();
-        json!({ "nodes": nodes })
+        json!({
+            "outputs": outputs,
+            "active_node_ids": [],
+            "active_local": true,
+            "sync_buffer_ms": 260,
+        })
     }
 }
 
@@ -782,32 +791,38 @@ mod tests {
     #[test]
     fn origin_check_blocks_cross_site_websocket() {
         let mut ok_headers = HeaderMap::new();
-        ok_headers.insert(header::HOST, HeaderValue::from_static("192.168.1.31:8080"));
-        ok_headers.insert(header::ORIGIN, HeaderValue::from_static("https://192.168.1.31:8080"));
+        ok_headers.insert(header::HOST, HeaderValue::from_static("speaker.local:8080"));
+        ok_headers.insert(header::ORIGIN, HeaderValue::from_static("https://speaker.local:8080"));
         assert!(origin_ok(&ok_headers));
 
         let mut evil = HeaderMap::new();
-        evil.insert(header::HOST, HeaderValue::from_static("192.168.1.31:8080"));
+        evil.insert(header::HOST, HeaderValue::from_static("speaker.local:8080"));
         evil.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
         assert!(!origin_ok(&evil));
 
         let mut native = HeaderMap::new();
-        native.insert(header::HOST, HeaderValue::from_static("192.168.1.31:8080"));
+        native.insert(header::HOST, HeaderValue::from_static("speaker.local:8080"));
         assert!(origin_ok(&native));
     }
 
     #[test]
-    fn outputs_snapshot_matches_pr504_format() {
+    fn outputs_snapshot_matches_virtual_outputs_contract() {
         let (dir, vs) = temp_vs();
         let code = vs.issue_pair_code("Спальня");
         let (node, _) = vs.redeem_pair_code(&code, "").unwrap();
-        assert_eq!(vs.outputs_snapshot()["nodes"].as_array().unwrap().len(), 0);
+        assert_eq!(vs.outputs_snapshot()["outputs"].as_array().unwrap().len(), 0);
+        assert_eq!(vs.outputs_snapshot()["active_local"], true);
         let _rx = vs.register_peer(&node.id);
         let snap = vs.outputs_snapshot();
-        let arr = snap["nodes"].as_array().unwrap();
+        let arr = snap["outputs"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["id"], node.id);
-        assert_eq!(arr[0]["connected"], true);
+        assert_eq!(arr[0]["kind"], "node");
+        assert_eq!(arr[0]["group"], "virtual");
+        assert_eq!(arr[0]["node_id"], node.id);
+        assert_eq!(arr[0]["id"], format!("node:{}", node.id));
+        assert_eq!(arr[0]["online"], true);
+        assert_eq!(snap["active_node_ids"], json!([]));
+        assert_eq!(snap["active_local"], true);
         let _ = fs::remove_dir_all(dir);
     }
 }
