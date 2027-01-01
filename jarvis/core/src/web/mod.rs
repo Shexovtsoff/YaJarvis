@@ -48,6 +48,7 @@ mod talk;
 pub(crate) mod tls;
 mod ui;
 mod update;
+pub mod virtual_speakers;
 mod vpn;
 
 use crate::{plugins::Host, settings::Store, vpn::Proxy};
@@ -84,6 +85,7 @@ pub struct Web {
     pub wifi_setup: Arc<crate::wifi_ap::WifiSetupManager>,
     pub mdns: Arc<crate::mdns::MdnsResponder>,
     pub tls: Arc<tls::TlsState>,
+    pub virtual_speakers: virtual_speakers::SharedVs,
     pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
@@ -109,6 +111,7 @@ impl Web {
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
         let mdns = crate::mdns::MdnsResponder::new(store.clone());
         let tls = Arc::new(tls::TlsState::load_or_create(&data_dir, &mdns.active_domain()));
+        let virtual_speakers = virtual_speakers::VirtualSpeakers::open(&data_dir);
         let sale_prep_lock = Arc::new(tokio::sync::Mutex::new(()));
         let maintenance = sale_prep::MaintenanceCtx {
             store: store.clone(),
@@ -121,6 +124,7 @@ impl Web {
         let mcp = engine.tools.mcp.clone().unwrap_or_else(|| crate::mcp::Mcp::new(store.clone(), proxy.clone(), &data_dir));
         Arc::new(Web {
             store, plugins, proxy, mcp, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns, tls,
+            virtual_speakers,
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(),
@@ -212,6 +216,12 @@ pub fn router(app: App) -> Router {
         .route("/api/security/https", put(tls::set_mode))
         .route("/api/security/https/rotate", post(tls::rotate))
         .route("/api/security/https/cert", get(tls::cert))
+        .route("/api/virtual-speakers/nodes", get(virtual_speakers::list_nodes))
+        .route("/api/virtual-speakers/pair-code", post(virtual_speakers::create_pair_code))
+        .route("/api/virtual-speakers/nodes/{id}/ticket", post(virtual_speakers::create_ticket))
+        .route("/api/virtual-speakers/nodes/{id}/revoke", post(virtual_speakers::revoke_node))
+        .route("/api/virtual-speakers/nodes/{id}/rotate", post(virtual_speakers::rotate_node))
+        .route("/api/virtual-speakers/revoke-all", post(virtual_speakers::revoke_all))
         .route("/api/security/prepare-for-sale", post(sale_prep::prepare_for_sale))
         .route("/api/security/rebind-alice", post(sale_prep::rebind_alice))
         .route("/api/update", get(update::get).put(update::put))
@@ -472,6 +482,9 @@ pub fn router(app: App) -> Router {
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/setup", post(auth::setup))
+        .route("/api/virtual-speakers/pair", post(virtual_speakers::pair_redeem))
+        .route("/api/virtual-speakers/ws-session", post(virtual_speakers::exchange_ticket))
+        .route("/api/virtual-speakers/ws", get(virtual_speakers::ws_handler))
         .route("/api/panel/theme.css", get(panel::theme_css))
         .route("/api/panel/themes/{id}/bg", get(panel::theme_bg))
         .route("/api/panel/fonts/{id}/{file}", get(fonts::font_file))
